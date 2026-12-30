@@ -14,7 +14,7 @@ jobs:
       - run: sudo curl -sfLo /usr/local/bin/mxcli "$MXCLI" && sudo chmod +x /usr/local/bin/mxcli
       - run: mxcli check module.mdl
       - run: ./build.sh 10.24.0
-      - run: unzip -l dist/AutomatioConnector.mpk
+      - run: unzip -l dist/AutomatioConnector.mpk | tee /dev/stderr | grep -q license.txt
       - run: test/run.sh "$(ls "$PWD"/build/*.mpr)"
       - uses: actions/upload-artifact@v6
         with: { name: AutomatioConnector, path: dist/AutomatioConnector.mpk, if-no-files-found: error }

@@ -4,4 +4,5 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mxcli new Build --version "$1" --theme none --layout none --skip-build --output-dir "$PWD/build"
 mxcli exec module.mdl -p build/*.mpr
+cp LICENSE build/themesource/automatioconnector/license.txt
 mxcli marketplace package AutomatioConnector -p build/*.mpr -o dist
