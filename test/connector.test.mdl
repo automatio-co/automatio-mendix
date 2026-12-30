@@ -1,0 +1,84 @@
+/**
+ * @test the key is accepted
+ * @expect $works = true
+ */
+$works = call microflow AutomatioConnector.TestConnection();
+/
+
+/**
+ * @test a task runs to its answer, quotes and line breaks included
+ * @expect $task/Status = AutomatioConnector.TaskStatus.completed
+ * @expect $task/Result = 'Did: Say "hello" to C:\temp & ünï'
+ * @expect $task/CreditsSpent = 12.5
+ */
+$task = call microflow AutomatioConnector.RunTask(Goal = 'Say "hello" to C:\temp & ünï', WaitMinutes = 1);
+/
+
+/**
+ * @test a busy service is asked again and the task starts once
+ * @expect $task/Status = AutomatioConnector.TaskStatus.running
+ */
+$task = call microflow AutomatioConnector.StartTask(Goal = 'BUSY');
+/
+
+/**
+ * @test a task that needs a person comes back with that state
+ * @expect $task/Status = AutomatioConnector.TaskStatus.awaiting_input
+ * @expect $task/Result = empty
+ */
+$task = call microflow AutomatioConnector.RunTask(Goal = 'ASK', WaitMinutes = 1);
+/
+
+/**
+ * @test no time to wait gives back the running task
+ * @expect $task/Status = AutomatioConnector.TaskStatus.running
+ * @expect $task/JobId != empty
+ */
+$task = call microflow AutomatioConnector.RunTask(Goal = 'SLOW', WaitMinutes = 0);
+/
+
+/**
+ * @test a refusal says why
+ * @throws 'This key has no "Agent runs"'
+ */
+$task = call microflow AutomatioConnector.StartTask(Goal = 'BROKEN');
+/
+
+/**
+ * @test an unknown task says so
+ * @throws 'Job not found'
+ */
+$task = call microflow AutomatioConnector.GetTask(JobId = 'no such/task');
+/
+
+/**
+ * @test an empty task is refused before anything is sent
+ * @throws 'The goal for Automatio is empty.'
+ */
+$task = call microflow AutomatioConnector.StartTask(Goal = '');
+/
+
+/**
+ * @test a search gives a list
+ * @expect count($results) = 2
+ * @expect $first/Title = 'first'
+ * @expect $first/Description = 'Node.js "LTS"'
+ */
+$results = call microflow AutomatioConnector.SearchWeb(Query = 'Node.js "LTS"');
+$first = head $results;
+/
+
+/**
+ * @test a search without a result gives an empty list
+ * @expect count($results) = 0
+ */
+$results = call microflow AutomatioConnector.SearchWeb(Query = 'nothing');
+/
+
+/**
+ * @test a page is read
+ * @expect $page/Title = 'Example Domain'
+ * @expect $page/Content = '# Example'
+ */
+$page = call microflow AutomatioConnector.ReadPage(Url = 'https://example.com');
+/

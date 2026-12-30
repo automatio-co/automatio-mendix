@@ -1,0 +1,289 @@
+mdl 1;
+
+-- The Automatio connector module for Mendix. build.sh runs this script on an empty app and packs the module.
+
+create or modify module AutomatioConnector (Version: '1.0.0');
+
+/** The API key of your Automatio account, from https://automatio.ai/integrations?tab=api-keys. Tick "Agent runs" for tasks and "Data tools" for searching and reading. Leave the default empty and set the value for each environment. */
+create or modify constant AutomatioConnector.ApiKey (Type: String, DefaultValue: '');
+
+/** The address of the service. Change it only for a test with a stand-in. */
+create or modify constant AutomatioConnector.ServiceUrl folder '_Internal' (Type: String, DefaultValue: 'https://automatio.ai');
+
+-- ---------------------------------------------------------------- entities
+
+/** The state of a task. */
+create or modify enumeration AutomatioConnector.TaskStatus (
+  running 'Running',
+  awaiting_input 'Waiting for an answer from a person',
+  completed 'Completed',
+  failed 'Failed',
+  cancelled 'Cancelled'
+);
+
+/** A task for the agent and, when Status is completed, its answer. */
+create or modify non-persistent entity AutomatioConnector.Task (
+  /** The id of the task. Store it to look at the task later. */
+  JobId: String(200),
+  /** The state of the task. */
+  Status: Enumeration(AutomatioConnector.TaskStatus),
+  /** The answer of the agent, as Markdown text. Empty until the task is completed. */
+  Result: String(unlimited),
+  /** What the task has cost so far. */
+  CreditsSpent: Decimal
+);
+
+/** The envelope around the answer of a tool. Only the microflows of this module use it. */
+create or modify non-persistent entity AutomatioConnector.ToolAnswer (
+  Success: Boolean
+);
+
+/** The part of a search answer that holds the results. Only the microflows of this module use it. */
+create or modify non-persistent entity AutomatioConnector.SearchData (
+  TotalResults: Integer
+);
+
+create association AutomatioConnector.SearchData_ToolAnswer from AutomatioConnector.SearchData to AutomatioConnector.ToolAnswer;
+
+/** One result of a search. */
+create or modify non-persistent entity AutomatioConnector.SearchResult (
+  Title: String(unlimited),
+  Url: String(unlimited),
+  Description: String(unlimited)
+);
+
+create association AutomatioConnector.SearchResult_SearchData from AutomatioConnector.SearchResult to AutomatioConnector.SearchData;
+
+/** The text of a web page. */
+create or modify non-persistent entity AutomatioConnector.WebPage (
+  Url: String(unlimited),
+  Title: String(unlimited),
+  /** The text of the page as Markdown. */
+  Content: String(unlimited)
+);
+
+create association AutomatioConnector.WebPage_ToolAnswer from AutomatioConnector.WebPage to AutomatioConnector.ToolAnswer;
+
+-- ---------------------------------------------------------------- the service's answers
+
+create or modify json structure AutomatioConnector.JSON_Task folder '_Internal'
+  sample '{"jobId":"a","status":"completed","result":"text","creditsSpent":1.5}';
+
+create or modify import mapping AutomatioConnector.IMM_Task folder '_Internal'
+  with json structure AutomatioConnector.JSON_Task
+{
+  create AutomatioConnector.Task {
+    JobId = jobId,
+    Status = status,
+    Result = result,
+    CreditsSpent = creditsSpent
+  }
+};
+
+create or modify json structure AutomatioConnector.JSON_Search folder '_Internal'
+  sample '{"success":true,"data":{"total_results":1,"results":[{"title":"a","url":"b","description":"c"}]}}';
+
+create or modify import mapping AutomatioConnector.IMM_Search folder '_Internal'
+  with json structure AutomatioConnector.JSON_Search
+{
+  create AutomatioConnector.ToolAnswer {
+    Success = success,
+    create AutomatioConnector.SearchData_ToolAnswer/AutomatioConnector.SearchData = data {
+      TotalResults = total_results,
+      create AutomatioConnector.SearchResult_SearchData/AutomatioConnector.SearchResult = results {
+        Title = title,
+        Url = url,
+        Description = description
+      }
+    }
+  }
+};
+
+create or modify json structure AutomatioConnector.JSON_WebPage folder '_Internal'
+  sample '{"success":true,"data":{"url":"a","title":"b","content":"c"}}';
+
+create or modify import mapping AutomatioConnector.IMM_WebPage folder '_Internal'
+  with json structure AutomatioConnector.JSON_WebPage
+{
+  create AutomatioConnector.ToolAnswer {
+    Success = success,
+    create AutomatioConnector.WebPage_ToolAnswer/AutomatioConnector.WebPage = data {
+      Url = url,
+      Title = title,
+      Content = content
+    }
+  }
+};
+
+-- ---------------------------------------------------------------- Java
+
+/** Sends one request to Automatio and gives back the JSON answer. Tries again when the service is busy. An error of the service becomes a Mendix error with the service's own words. */
+create or modify java action AutomatioConnector.CallService folder '_Internal' (
+  /** The path after /api/v1/. */
+  Path: String not null,
+  /** The name of the one field to send. Empty for a request that only reads. */
+  FieldName: String,
+  /** The value of that field. */
+  FieldValue: String
+) returns String as $Answer
+as $$
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import com.mendix.core.Core;
+import com.mendix.http.HttpHeader;
+import com.mendix.http.HttpMethod;
+import com.mendix.http.HttpResponse;
+import com.mendix.systemwideinterfaces.MendixRuntimeException;
+String key = (String) Core.getConfiguration().getConstantValue("AutomatioConnector.ApiKey");
+if (key == null || key.isBlank())
+	throw new MendixRuntimeException("The constant AutomatioConnector.ApiKey is empty. Create a key at https://automatio.ai/integrations?tab=api-keys");
+URI address = URI.create(Core.getConfiguration().getConstantValue("AutomatioConnector.ServiceUrl") + "/api/v1/" + Path);
+HttpHeader[] headers = {
+	new HttpHeader("Authorization", "Bearer " + key.trim()),
+	new HttpHeader("Content-Type", "application/json"),
+	new HttpHeader("Accept", "application/json")
+};
+byte[] body = null;
+if (FieldName != null && !FieldName.isEmpty()) {
+	if (FieldValue == null || FieldValue.isBlank())
+		throw new MendixRuntimeException("The " + FieldName + " for Automatio is empty.");
+	// With the same idempotencyKey a second try never starts a second task.
+	String extra = Path.equals("agent") ? ",\"idempotencyKey\":\"" + UUID.randomUUID() + "\"" : "";
+	body = ("{" + quote(FieldName) + ":" + quote(FieldValue) + extra + "}").getBytes(StandardCharsets.UTF_8);
+}
+
+for (int attempt = 1; ; attempt++) {
+	String problem;
+	boolean passing = true;
+	try (HttpResponse response = Core.http().executeHttpRequest(address, body == null ? HttpMethod.GET : HttpMethod.POST, headers,
+			body == null ? null : new ByteArrayInputStream(body))) {
+		int status = response.getStatusCode();
+		String text = response.getContent() == null ? "" : new String(response.getContent().readAllBytes(), StandardCharsets.UTF_8);
+		if (status >= 200 && status < 300) return text;
+		passing = status == 429 || status >= 500;
+		problem = "Automatio answered with " + status + ": " + reason(text);
+	} catch (IOException error) {
+		problem = "Automatio could not be reached: " + error.getMessage();
+	}
+	if (!passing || attempt == TRIES) throw new MendixRuntimeException(problem);
+	Thread.sleep(attempt * 2000L);
+}
+$$
+extra code $$
+private static final int TRIES = 3;
+private static final java.util.regex.Pattern ERROR = java.util.regex.Pattern.compile("\"error\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+
+/** The text of the field "error", or the start of the answer when there is none. */
+private static String reason(String answer) {
+	java.util.regex.Matcher match = ERROR.matcher(answer);
+	if (match.find()) return match.group(1).replace("\\\"", "\"").replace("\\n", " ");
+	return answer.length() > 200 ? answer.substring(0, 200) : answer;
+}
+
+/** The text as a JSON string. */
+private static String quote(String text) {
+	StringBuilder json = new StringBuilder("\"");
+	for (char c : text.toCharArray()) {
+		if (c == '"' || c == '\\') json.append('\\').append(c);
+		else if (c < ' ') json.append(String.format("\\u%04x", (int) c));
+		else json.append(c);
+	}
+	return json.append('"').toString();
+}
+$$;
+
+/** Waits before the next look at a task. */
+create or modify java action AutomatioConnector.Wait folder '_Internal' (
+  Seconds: Integer not null
+) returns Boolean as $Done
+as $$
+Thread.sleep(Seconds * 1000L);
+return true;
+$$;
+
+-- ---------------------------------------------------------------- microflows to use
+
+/** Starts a task and comes back at once. Store the JobId of the answer and look at the task later with GetTask, for example from a scheduled event. */
+create or modify microflow AutomatioConnector.StartTask ($Goal: String)
+returns AutomatioConnector.Task as $Task
+folder 'USE_ME'
+begin
+  $Answer = call java action AutomatioConnector.CallService(Path = 'agent', FieldName = 'goal', FieldValue = $Goal);
+  $Task = import from mapping AutomatioConnector.IMM_Task($Answer);
+  return $Task;
+end;
+
+/** Gives back the state of a task and, when it is completed, the answer. */
+create or modify microflow AutomatioConnector.GetTask ($JobId: String)
+returns AutomatioConnector.Task as $Task
+folder 'USE_ME'
+begin
+  $Answer = call java action AutomatioConnector.CallService(Path = 'agent/' + urlEncode($JobId), FieldName = empty, FieldValue = empty);
+  $Task = import from mapping AutomatioConnector.IMM_Task($Answer);
+  return $Task;
+end;
+
+/** Starts a task and waits for the answer, at most WaitMinutes. Check Status: when it is still "running", the task goes on and GetTask gives the answer later. */
+create or modify microflow AutomatioConnector.RunTask ($Goal: String, $WaitMinutes: Integer)
+returns AutomatioConnector.Task as $Task
+folder 'USE_ME'
+begin
+  $Task = call microflow AutomatioConnector.StartTask(Goal = $Goal);
+  declare $Deadline DateTime = addMinutes([%CurrentDateTime%], $WaitMinutes);
+  while $Task/Status = AutomatioConnector.TaskStatus.running and [%CurrentDateTime%] < $Deadline
+  begin
+    $Waited = call java action AutomatioConnector.Wait(Seconds = 3);
+    $Now = call microflow AutomatioConnector.GetTask(JobId = $Task/JobId);
+    change $Task (Status = $Now/Status, Result = $Now/Result, CreditsSpent = $Now/CreditsSpent);
+  end while;
+  return $Task;
+end;
+
+/** Searches the web and gives back a list of results with title, address and description. */
+create or modify microflow AutomatioConnector.SearchWeb ($Query: String)
+returns List of AutomatioConnector.SearchResult as $Results
+folder 'USE_ME'
+begin
+  $Answer = call java action AutomatioConnector.CallService(Path = 'tools/web_search', FieldName = 'query', FieldValue = $Query);
+  $ToolAnswer = import from mapping AutomatioConnector.IMM_Search($Answer);
+  retrieve $DataList from $ToolAnswer/AutomatioConnector.SearchData_ToolAnswer;
+  $Data = head $DataList;
+  retrieve $Results from $Data/AutomatioConnector.SearchResult_SearchData;
+  return $Results;
+end;
+
+/** Reads one web page and gives back its title and its text. */
+create or modify microflow AutomatioConnector.ReadPage ($Url: String)
+returns AutomatioConnector.WebPage as $Page
+folder 'USE_ME'
+begin
+  $Answer = call java action AutomatioConnector.CallService(Path = 'tools/web_read_url', FieldName = 'url', FieldValue = $Url);
+  $ToolAnswer = import from mapping AutomatioConnector.IMM_WebPage($Answer);
+  retrieve $Pages from $ToolAnswer/AutomatioConnector.WebPage_ToolAnswer;
+  $Page = head $Pages;
+  return $Page;
+end;
+
+/** Costs nothing: true when the API key works, otherwise an error with the reason. */
+create or modify microflow AutomatioConnector.TestConnection ()
+returns Boolean as $Works
+folder 'USE_ME'
+begin
+  $Answer = call java action AutomatioConnector.CallService(Path = 'me', FieldName = empty, FieldValue = empty);
+  return true;
+end;
+
+-- ---------------------------------------------------------------- roles
+
+-- May start tasks, search and read.
+create module role AutomatioConnector.User;
+
+grant execute on microflow AutomatioConnector.StartTask to AutomatioConnector.User;
+grant execute on microflow AutomatioConnector.GetTask to AutomatioConnector.User;
+grant execute on microflow AutomatioConnector.RunTask to AutomatioConnector.User;
+grant execute on microflow AutomatioConnector.SearchWeb to AutomatioConnector.User;
+grant execute on microflow AutomatioConnector.ReadPage to AutomatioConnector.User;
+grant execute on microflow AutomatioConnector.TestConnection to AutomatioConnector.User;

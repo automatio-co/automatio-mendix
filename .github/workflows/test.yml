@@ -1,0 +1,38 @@
+name: test
+on: { push: , pull_request: , workflow_dispatch: }
+permissions: { contents: read }
+env:
+  MXCLI: https://github.com/mendixlabs/mxcli/releases/download/nightly-20261230-6bb563c35/mxcli-linux-amd64
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: sudo curl -sfLo /usr/local/bin/mxcli "$MXCLI" && sudo chmod +x /usr/local/bin/mxcli
+      - run: mxcli check module.mdl
+      - run: ./build.sh 10.24.0
+      - run: unzip -l dist/AutomatioConnector.mpk
+      - run: test/run.sh "$(ls "$PWD"/build/*.mpr)"
+      - uses: actions/upload-artifact@v6
+        with: { name: AutomatioConnector, path: dist/AutomatioConnector.mpk, if-no-files-found: error }
+  install:
+    # The packed module in a fresh app of a newer Mendix.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { mendix: ['10.24', '11.12'] }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@v6
+        with: { name: AutomatioConnector, path: dist }
+      - run: sudo curl -sfLo /usr/local/bin/mxcli "$MXCLI" && sudo chmod +x /usr/local/bin/mxcli
+      - run: mxcli new Fresh --version ${{ matrix.mendix }} --theme none --layout none --skip-build --output-dir "$PWD/fresh"
+      - run: mxcli marketplace install --file dist/AutomatioConnector.mpk -p fresh/*.mpr
+      - run: test/run.sh "$(ls "$PWD"/fresh/*.mpr)"
